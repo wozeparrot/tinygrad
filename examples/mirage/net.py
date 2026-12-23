@@ -78,12 +78,12 @@ class NativeStep:
                                   symbolic_vars={decoder.pos:"start_pos"},wasm=True)
     source = source.replace("#include <tgmath.h>","")
     # Binary caching avoids repeating the whole-program C compile on later runs.
-    key = hashlib.sha256((source+platform.machine()+platform.processor()+os.getenv("CC","clang")).encode()).hexdigest()
+    key = hashlib.sha256((source+platform.machine()+platform.processor()+os.getenv("CC","clang")+"-O3").encode()).hexdigest()
     if (lib_bytes:=diskcache_get("mirage_native_step",key)) is None:
       with tempfile.TemporaryDirectory(prefix="mirage-compile-") as td:
         c,so = Path(td)/"step.c",Path(td)/"step.so"
         c.write_text(source)
-        subprocess.check_call([os.getenv("CC","clang"),"-shared","-fPIC","-O2","-march=native","-ffreestanding",
+        subprocess.check_call([os.getenv("CC","clang"),"-shared","-fPIC","-O3","-march=native","-ffreestanding",
                                "-fno-math-errno","-nostdlib",str(c),"-o",str(so)])
         lib_bytes = so.read_bytes()
       diskcache_put("mirage_native_step",key,lib_bytes)

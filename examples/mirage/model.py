@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse, functools, json, math, re, struct
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from tinygrad import Tensor, TinyJit, dtypes, Device, UOp
@@ -537,7 +538,9 @@ class Mirage:
   def encode(self,img) -> dict:
     canvas,meta = self.letterbox(img)
     ms = {s:self.valid_mask(meta,s) for s in (2,4,8,16,32)}
-    E,D,S4,det = self.encode_jit(canvas,*(ms[s] for s in (2,4,8,16,32)))
+    args = (canvas,*(ms[s] for s in (2,4,8,16,32)))
+    # Kernel search is cold-only and substantially improves the repeated encoder path.
+    with Context(BEAM=2 if self.encode_jit.cnt == 1 else 0): E,D,S4,det = self.encode_jit(*args)
     return dict(meta=meta,ms=ms,E=E,D=D,S4=S4,det=det,valid=ms[32].flatten().cast(dtypes.bool))
 
   def detect(self,enc:dict,conf:float=0.5,text_conf:float=0.35,nms_iou:float|None=0.5) -> dict:
@@ -578,7 +581,7 @@ class Mirage:
     return self.proto(U,m4),self.coef(D,m8)
 
   def masks(self,enc:dict,boxes:list[dict]) -> list[Tensor]:
-    P,C = self.mask_jit(enc["D"],enc["S4"],enc["ms"][4],enc["ms"][8])
+    with Context(BEAM=2 if self.mask_jit.cnt == 1 else 0): P,C = self.mask_jit(enc["D"],enc["S4"],enc["ms"][4],enc["ms"][8])
     P,C = P[0],C[0]
     out = []
     ys = [(y+0.5)/128 for y in range(128)]
@@ -638,7 +641,7 @@ class Mirage:
       seg = strip[:,xs:xs+320]
       win = seg.pad(((0,0),(0,320-seg.shape[1]),(0,0)),value=_normalized_uint8(127))
       J = win.permute(2,0,1).unsqueeze(0)
-      q = self.reader_jit(J).tolist()
+      with Context(BEAM=2 if self.reader_jit.cnt == 1 else 0): q = self.reader_jit(J).tolist()
       lo,hi = (0 if xs == 0 else 12),(math.ceil((U-xs)/4) if xs+320 >= U else 68)
       for t in range(lo,min(hi,80)):
         if xs//4+t < n_frames: labels.append(max(range(len(q[t])),key=lambda k:q[t][k]))
@@ -724,7 +727,7 @@ class Decoder:
     if self.native is not None:
       nxt = self.native.step(tok,t,ids)
     else:
-      with Context(NO_MEMORY_PLANNER=1):
+      with Context(BEAM=1 if self.step_jit.cnt == 1 else 0,NO_MEMORY_PLANNER=1):
         nxt = int(self.step_jit(Tensor(tok,dtype=dtypes.int32).clone(),self.pos.bind(t),Tensor(ids,dtype=dtypes.int32).clone()).item())
       if t == 1 and not self.native_failed:
         try:
@@ -737,7 +740,7 @@ class Decoder:
     self.tokens.append(tok)
     return nxt
 
-  def generate(self,language:str,max_tokens:int=512) -> list[int]:
+  def generate(self,language:str,max_tokens:int=512,on_token=None) -> list[int]:
     lang = self.m.vocab.lang_ids.get(language,self.m.vocab.lang_ids["en"])
     nxt = self.step(self.m.vocab.bos)
     nxt = self.step(lang)
@@ -745,6 +748,7 @@ class Decoder:
     for _ in range(min(max_tokens,self.max_context-len(self.tokens))):
       if nxt == self.m.vocab.eos: break
       out.append(nxt)
+      if on_token is not None: on_token(nxt)
       nxt = self.step(nxt)
     return out
 
@@ -1078,20 +1082,38 @@ class Pipeline:
     det = m.detect(enc,conf=opts.get("conf",0.3),text_conf=opts.get("text_conf",0.35),nms_iou=opts.get("nms",0.5))
     objects,texts = det["object"][:opts.get("max_objects",20)],det["text"][:opts.get("max_text_lines",20)]
     to_1000 = lambda b:m.to_1000(b,meta)
-    ocr = []
-    for b in texts:
-      bb = to_1000(b["box"])
-      px = (bb[0]/1000*meta["W"],bb[1]/1000*meta["H"],bb[2]/1000*meta["W"],bb[3]/1000*meta["H"])
-      ocr.append(m.read(image,px,self.charset))
-    M,mvalid,refs = m.memory(enc,objects,texts,self.vocab)
-    ids = Decoder(m,M,mvalid,refs).generate(opts.get("language","en"),opts.get("max_tokens",512))
+    fmt = opts.get("mask_format","polygons")
+    if fmt not in ("largest","polygons"): raise ValueError("mask_format must be 'largest' or 'polygons'")
+    def read_text():
+      out = []
+      for b in texts:
+        bb = to_1000(b["box"])
+        px = (bb[0]/1000*meta["W"],bb[1]/1000*meta["H"],bb[2]/1000*meta["W"],bb[3]/1000*meta["H"])
+        out.append(m.read(image,px,self.charset))
+      return out
+    want_masks = opts.get("masks",True) and objects
+    native_key = (256+len(objects)+len(texts),1536)
+    warm = (not texts or m.reader_jit.captured is not None) and (not want_masks or m.mask_jit.captured is not None) and native_key in m.native_templates
+    if warm:
+      # Captured stages only read the encoder output. Compilation remains sequential on the cold path.
+      with ThreadPoolExecutor(max_workers=2) as pool:
+        ocr_job = pool.submit(read_text)
+        mask_job = None
+        object_refs = {self.vocab.ref_id("object",i) for i in range(len(objects))}
+        def start_mask(tok):
+          nonlocal mask_job
+          if mask_job is None and tok in object_refs: mask_job = pool.submit(m.masks,enc,objects)
+        M,mvalid,refs = m.memory(enc,objects,texts,self.vocab)
+        ids = Decoder(m,M,mvalid,refs).generate(opts.get("language","en"),opts.get("max_tokens",512),on_token=start_mask if want_masks else None)
+        ocr = ocr_job.result()
+        probs = mask_job.result() if mask_job is not None else None
+    else:
+      ocr = read_text()
+      M,mvalid,refs = m.memory(enc,objects,texts,self.vocab)
+      ids = Decoder(m,M,mvalid,refs).generate(opts.get("language","en"),opts.get("max_tokens",512))
+      probs = m.masks(enc,objects) if want_masks else None
     decoded = self.vocab.decode(ids)
-    mask_out = None
-    if opts.get("masks",True) and objects:
-      probs = m.masks(enc,objects)
-      fmt = opts.get("mask_format","polygons")
-      if fmt not in ("largest","polygons"): raise ValueError("mask_format must be 'largest' or 'polygons'")
-      mask_out = {i:mask_polygons(p,meta,opts.get("mask_threshold",0.5),fmt == "largest") for i,p in enumerate(probs)}
+    mask_out = None if probs is None else {i:mask_polygons(p,meta,opts.get("mask_threshold",0.5),fmt == "largest") for i,p in enumerate(probs)}
     out = assemble(decoded,objects,texts,ocr,to_1000,masks=mask_out)
     if not opts.get("reasoning",True): out.pop("reasoning",None)
     if (sections:=opts.get("sections")) is not None: out = {k:v for k,v in out.items() if k in sections}
